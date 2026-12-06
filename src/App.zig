@@ -2316,10 +2316,7 @@ fn spawnNewWindow(self: *App) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pwd: ?[:0]const u8 = pwd: {
-        const url = self.term.getPwd() orelse break :pwd null;
-        break :pwd clipboard_format.osc7Path(arena, url) catch null;
-    };
+    const pwd: ?[:0]const u8 = self.term.getPwd();
 
     const envp = self.spawnEnvp(arena, pwd, null) catch |err| {
         log.err("spawn env setup failed: {}", .{err});
