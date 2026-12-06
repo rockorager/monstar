@@ -520,6 +520,7 @@ const AppStreamHandler = struct {
             .clipboard_contents, .kitty_clipboard => {},
             // libghostty implements only drops and refuses drag-out.
             .kitty_dnd => if (!self.app.handleKittyDrag(value)) self.terminal_handler.vt(action, value),
+            .report_pwd => self.reportPwd(value.url),
             else => self.terminal_handler.vt(action, value),
         }
         switch (action) {
@@ -572,6 +573,21 @@ const AppStreamHandler = struct {
             },
             else => {},
         }
+    }
+
+    /// Store a shell's working directory report as a plain local path, as
+    /// Ghostty and foot do. Reports that are not local `file://` URLs, such
+    /// as the bare paths of OSC 9;9 and OSC 1337 CurrentDir, keep the last
+    /// good directory; an empty report clears it.
+    fn reportPwd(self: *AppStreamHandler, url: []const u8) void {
+        if (url.len == 0) return self.terminal_handler.vt(.report_pwd, .{ .url = url });
+        var arena_state: std.heap.ArenaAllocator = .init(self.app.alloc);
+        defer arena_state.deinit();
+        const path = clipboard_format.osc7Path(arena_state.allocator(), url) catch |err| {
+            log.warn("pwd report decode failed: {}", .{err});
+            return;
+        } orelse return;
+        self.terminal_handler.vt(.report_pwd, .{ .url = path });
     }
 };
 
@@ -2576,10 +2592,7 @@ fn pipeText(self: *App, source: keybind.Pipe.Source, command: [:0]const u8) void
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pwd: ?[:0]const u8 = pwd: {
-        const url = self.term.getPwd() orelse break :pwd null;
-        break :pwd clipboard_format.osc7Path(arena, url) catch null;
-    };
+    const pwd: ?[:0]const u8 = self.term.getPwd();
     const envp = self.spawnEnvp(arena, pwd, null) catch |err| {
         log.err("pipe command env setup failed: {}", .{err});
         return;
@@ -3772,6 +3785,38 @@ test "mode 2031 reports only on query, not when enabled or restored" {
     app.stream.nextSlice("\x1b[?2031h\x1b[?2031s\x1b[?2031l\x1b[?2031r\x1b[?996n");
     try std.testing.expect(app.term.modes.get(.report_color_scheme));
     try std.testing.expectEqualStrings("\x1b[?997;2n", app.write_queue.items[1..]);
+}
+
+test "pwd reports keep the last local file URL as a decoded path" {
+    const alloc = std.testing.allocator;
+    const app = try alloc.create(App);
+    defer alloc.destroy(app);
+    app.alloc = alloc;
+    app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer app.term.deinit(alloc);
+    app.stream = .init(.{
+        .allocator = alloc,
+        .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+    });
+    defer app.stream.deinit();
+    app.stream.handler.terminal_handler.effects = .readonly;
+
+    app.stream.nextSlice("\x1b]7;file://localhost/tmp/my%20dir\x1b\\");
+    try std.testing.expectEqualStrings("/tmp/my dir", app.term.getPwd().?);
+
+    // Nushell with osc9_9 sends a bare OSC 9;9 path after every OSC 7.
+    for ([_][]const u8{
+        "\x1b]9;9;/\x1b\\",
+        "\x1b]1337;CurrentDir=/\x07",
+        "\x1b]7;file://otherhost.example/srv\x1b\\",
+        "\x1b]7;/\x1b\\",
+    }) |report| {
+        app.stream.nextSlice(report);
+        try std.testing.expectEqualStrings("/tmp/my dir", app.term.getPwd().?);
+    }
+
+    app.stream.nextSlice("\x1b]7;\x1b\\");
+    try std.testing.expectEqual(null, app.term.getPwd());
 }
 
 /// DEC mode 2048 (in-band size reports): the terminal must send a size
