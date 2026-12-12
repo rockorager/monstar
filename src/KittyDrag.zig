@@ -1,8 +1,8 @@
 //! Terminal side of drag-out in the Kitty drag-and-drop protocol (OSC 72),
-//! where a program starts a native drag. libghostty implements only drops
-//! and refuses these commands, so App routes them here first. This type
-//! owns the protocol state and writes replies; App owns the pointer gesture
-//! and the native drag.
+//! where a program starts a native drag. App routes drag-out commands here
+//! instead of libghostty so machine IDs are checked before advertising
+//! remote file URLs. This type owns the protocol state and writes replies;
+//! App owns the pointer gesture and the native drag.
 //!
 //! A session moves idle → requested (a drag gesture sent t=o) → offered
 //! (the MIME list arrived; pre-sent data and images may follow) → dragging

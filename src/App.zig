@@ -354,6 +354,8 @@ last_serial: u32,
 clipboard: Clipboard,
 kitty_clipboard: KittyClipboard,
 kitty_drag: KittyDrag,
+/// Dropped payload held until the Kitty OSC 72 client concludes the drop.
+kitty_drop_data: ?[]u8,
 const selection_word_boundaries = [_]u21{
     0,   ' ', '\t', '\'', '"',
     '│',
@@ -518,7 +520,8 @@ const AppStreamHandler = struct {
         // TerminalStream effect contract and through Monstar's poll loop.
         switch (action) {
             .clipboard_contents, .kitty_clipboard => {},
-            // libghostty implements only drops and refuses drag-out.
+            // Route drag-out through KittyDrag, which checks the client's
+            // machine ID before advertising remote file URLs.
             .kitty_dnd => if (!self.app.handleKittyDrag(value)) self.terminal_handler.vt(action, value),
             .report_pwd => self.reportPwd(value.url),
             else => self.terminal_handler.vt(action, value),
@@ -950,6 +953,7 @@ pub fn init(
         .clipboard = .init(alloc, window.data_manager, window.primary_manager),
         .kitty_clipboard = .init(alloc),
         .kitty_drag = .init(alloc),
+        .kitty_drop_data = null,
     };
     self.stream = .init(.{
         .allocator = alloc,
@@ -973,7 +977,7 @@ pub fn init(
     effects.bell = effectBell;
     effects.progress_report = effectProgressReport;
     effects.clipboard_read = effectClipboardRead;
-    effects.drag_and_drop = effectDragAndDrop;
+    effects.drop = effectDrop;
     self.stream.handler.terminal_handler.effects = effects;
     self.clipboard.setDndCallback(self, dndEvent);
     self.clipboard.setDragCallback(self, dragSourceEvent);
@@ -1046,6 +1050,12 @@ fn EffectResult(comptime field_name: []const u8) type {
     return @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn".return_type.?;
 }
 
+/// Second parameter type of an Effects callback, e.g. drop.
+fn EffectParam(comptime field_name: []const u8) type {
+    const FnPtr = @typeInfo(@FieldType(Effects, field_name)).optional.child;
+    return @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn".param_types[1].?;
+}
+
 fn effectWritePty(handler: *Handler, data: []const u8) void {
     appFromHandler(handler).writePty(data);
 }
@@ -1114,16 +1124,43 @@ fn effectClipboardRead(_: *Handler, read: vt.clipboard.Read) void {
     read.reply(.unsupported);
 }
 
-fn effectDragAndDrop(handler: *Handler, event: vt.kitty.dnd.Event) void {
-    if (event != .acceptance) return;
+fn effectDrop(handler: *Handler, event: EffectParam("drop")) void {
     const self = appFromHandler(handler);
-    const state = self.term.kitty_dnd orelse return;
-    const accepted = state.clientAccepted() orelse return;
-    self.clipboard.setDndAcceptance(switch (accepted) {
-        .none => .none,
-        .copy => .copy,
-        .move => .move,
-    });
+    switch (event) {
+        .registration => |reg| if (!reg.accepting) self.clearKittyDropData(),
+        .acceptance => |acceptance| self.clipboard.setDndAcceptance(switch (acceptance.operation) {
+            .none => .none,
+            .copy => .copy,
+            .move => .move,
+        }),
+        .data_request => |request| {
+            const state = self.term.kitty_dnd orelse return;
+            var writer: std.Io.Writer.Allocating = .init(self.alloc);
+            defer writer.deinit();
+            var next: ?vt.kitty.dnd.DataRequest = .{
+                .id = request.id,
+                .mime_index = request.mime_index,
+                .mime = request.mime,
+            };
+            while (next) |req| {
+                if (self.kitty_drop_data) |data| {
+                    state.drop.respondData(&writer.writer, req.id, data) catch break;
+                    next = state.drop.respondEnd(&writer.writer, req.id) catch break;
+                } else {
+                    next = state.drop.respondError(&writer.writer, req.id, .ENOENT) catch break;
+                }
+            }
+            self.writePty(writer.writer.buffered());
+        },
+        .concluded => self.clearKittyDropData(),
+    }
+}
+
+fn clearKittyDropData(self: *App) void {
+    if (self.kitty_drop_data) |data| {
+        self.alloc.free(data);
+        self.kitty_drop_data = null;
+    }
 }
 
 fn clipboardTarget(location: vt.clipboard.Location) ?Clipboard.Target {
@@ -1969,6 +2006,7 @@ pub fn deinit(self: *App) void {
     if (self.search) |*search| search.deinit(self.alloc, &self.term);
     self.kitty_clipboard.deinit();
     self.kitty_drag.deinit();
+    self.clearKittyDropData();
     self.clipboard.deinit();
     self.write_queue.deinit(self.alloc);
     if (self.pending_open_uri) |uri| self.alloc.free(uri);
@@ -4924,10 +4962,10 @@ fn readClipboardTransfer(self: *App) void {
             );
         },
         .dnd => |drop| {
-            if (self.term.kitty_dnd) |state| {
+            if (self.term.kitty_dnd) |state| if (state.drop.registered) {
                 self.writeKittyDndDrop(state, drop);
                 return;
-            }
+            };
             const text = self.formatDropPaste(drop.mime, drop.data) catch return;
             defer self.alloc.free(text);
             self.writeTerminalPaste(.text, "text/plain", text);
@@ -5291,6 +5329,94 @@ test "ordinary STRING pastes and text drops decode Latin-1" {
     }
 }
 
+test "kitty drop serves requested payload and releases it when concluded or replaced" {
+    const alloc = std.testing.allocator;
+    const linux = std.os.linux;
+    var output: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&output, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    defer _ = linux.close(output[0]);
+    defer _ = linux.close(output[1]);
+
+    const app = try alloc.create(App);
+    defer alloc.destroy(app);
+    app.alloc = alloc;
+    app.term = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 3 });
+    defer app.term.deinit(alloc);
+    app.stream = .init(.{
+        .allocator = alloc,
+        .handler = .{ .app = app, .terminal_handler = .init(&app.term) },
+    });
+    defer app.stream.deinit();
+    app.stream.handler.terminal_handler.effects = .readonly;
+    app.stream.handler.terminal_handler.effects.write_pty = effectWritePty;
+    app.stream.handler.terminal_handler.effects.drop = effectDrop;
+    app.write_queue = .empty;
+    app.write_queue_offset = 0;
+    defer app.write_queue.deinit(alloc);
+    app.pty.master = output[1];
+    app.rex_client = null;
+    app.clipboard = .init(alloc, null, null);
+    defer app.clipboard.deinit();
+    app.kitty_drag = .init(alloc);
+    defer app.kitty_drag.deinit();
+    app.kitty_drop_data = null;
+    defer app.clearKittyDropData();
+    var window: Window = undefined;
+    window.scale120 = 120;
+    app.window = &window;
+    app.layout.grid_x = 0;
+    app.layout.grid_y = 0;
+    app.font.cell_width = 10;
+    app.font.cell_height = 20;
+
+    app.stream.nextSlice("\x1b]72;t=a;text/plain\x1b\\");
+    const state = app.term.kitty_dnd.?;
+    try std.testing.expect(state.drop.registered);
+
+    app.writeKittyDndDrop(state, .{
+        .mime = "text/plain",
+        .data = "hello",
+        .x = 25,
+        .y = 25,
+        .operations = .{ .copy = true },
+    });
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "\x1b]72;t=M:x=2:y=1:X=25:Y=25:o=1:m=0;text/plain \x1b\\",
+        buf[0..try posix.read(output[0], &buf)],
+    );
+    try std.testing.expectEqualStrings("hello", app.kitty_drop_data.?);
+
+    app.stream.nextSlice("\x1b]72;t=r:x=1\x1b\\");
+    try std.testing.expectEqualStrings(
+        "\x1b]72;t=r:x=1:m=0;aGVsbG8=\x1b\\\x1b]72;t=r:x=1\x1b\\",
+        buf[0..try posix.read(output[0], &buf)],
+    );
+
+    app.stream.nextSlice("\x1b]72;t=r\x1b\\");
+    try std.testing.expectEqual(@as(?[]u8, null), app.kitty_drop_data);
+
+    // An unconcluded drop releases its payload when a new drag enters.
+    app.writeKittyDndDrop(state, .{
+        .mime = "text/plain",
+        .data = "stale",
+        .x = 0,
+        .y = 0,
+        .operations = .{ .copy = true },
+    });
+    _ = try posix.read(output[0], &buf);
+    try std.testing.expect(app.kitty_drop_data != null);
+
+    try std.testing.expect(dndEvent(app, .{ .motion = .{
+        .x = 10,
+        .y = 0,
+        .mime = "text/plain",
+        .operations = .{ .copy = true },
+    } }));
+    _ = try posix.read(output[0], &buf);
+    try std.testing.expectEqual(@as(?[]u8, null), app.kitty_drop_data);
+}
+
 test "terminal paste is atomic at the PTY backlog limit" {
     const alloc = std.testing.allocator;
     const app = try alloc.create(App);
@@ -5374,27 +5500,29 @@ fn clipboardLocation(target: Clipboard.Target) vt.clipboard.Location {
 fn dndEvent(ctx: *anyopaque, event: Clipboard.DndEvent) bool {
     const self: *App = @ptrCast(@alignCast(ctx));
     const state = self.term.kitty_dnd orelse return false;
+    if (!state.drop.registered) return false;
 
     var writer: std.Io.Writer.Allocating = .init(self.alloc);
     defer writer.deinit();
     switch (event) {
         .motion => |motion| {
             const mimes = [_][]const u8{motion.mime};
-            state.dragMove(
+            const discarded = state.drop.dragMove(
                 self.alloc,
                 &writer.writer,
                 self.kittyDndMove(motion.x, motion.y, motion.operations),
                 &mimes,
             ) catch return true;
+            if (discarded) self.clearKittyDropData();
         },
-        .leave => state.dragLeave(self.alloc, &writer.writer) catch return true,
+        .leave => state.drop.dragLeave(self.alloc, &writer.writer) catch return true,
     }
     self.writePty(writer.writer.buffered());
     return true;
 }
 
-/// Handle drag-out commands, which libghostty refuses. False means the
-/// command belongs to libghostty.
+/// Handle drag-out commands via KittyDrag so remote clients' file URLs are
+/// filtered by machine ID. False means the command belongs to libghostty.
 fn handleKittyDrag(self: *App, command: vt.osc.Command.KittyDndProtocol) bool {
     var writer: std.Io.Writer.Allocating = .init(self.alloc);
     defer writer.deinit();
@@ -5544,18 +5672,26 @@ fn writeKittyDndDrop(
     state: *vt.kitty.dnd.State,
     drop: Clipboard.DndData,
 ) void {
-    var writer: std.Io.Writer.Allocating = .init(self.alloc);
-    defer writer.deinit();
-    const items = [_]vt.kitty.dnd.Item{.{ .mime = drop.mime, .data = drop.data }};
-    state.dragDrop(
-        self.alloc,
-        &writer.writer,
-        self.kittyDndMove(drop.x, drop.y, drop.operations),
-        &items,
-    ) catch |err| {
+    const data = self.alloc.dupe(u8, drop.data) catch |err| {
         log.warn("Kitty drag-and-drop failed: {}", .{err});
         return;
     };
+
+    var writer: std.Io.Writer.Allocating = .init(self.alloc);
+    defer writer.deinit();
+    const mimes = [_][]const u8{drop.mime};
+    self.clearKittyDropData();
+    _ = state.drop.dragDrop(
+        self.alloc,
+        &writer.writer,
+        self.kittyDndMove(drop.x, drop.y, drop.operations),
+        &mimes,
+    ) catch |err| {
+        self.alloc.free(data);
+        log.warn("Kitty drag-and-drop failed: {}", .{err});
+        return;
+    };
+    self.kitty_drop_data = data;
     self.writePty(writer.writer.buffered());
 }
 
