@@ -51,6 +51,8 @@ pub fn collectKittyPlacements(
 
     var placements: std.ArrayList(KittyRenderItem) = .empty;
     errdefer placements.deinit(alloc);
+    var spans: std.ArrayList(PlaceholderSpan) = .empty;
+    defer spans.deinit(alloc);
 
     var it = state.imagePlacementIterator();
     while (it.next()) |placement| {
@@ -73,6 +75,10 @@ pub fn collectKittyPlacements(
             .source_width = placement.source_width,
             .source_height = placement.source_height,
         }, image.width, image.height) orelse continue;
+        if (placement.protocol.kitty.kind == .virtual) {
+            if (extendPlaceholderSpan(placements.items, &spans, placement.image_id, placement.protocol.kitty.placement_id, viewport)) continue;
+            try spans.append(alloc, .{ .index = placements.items.len, .last_row = viewport.viewport_row });
+        }
         try placements.append(alloc, .{
             .image_id = placement.image_id,
             .placement_id = placement.protocol.kitty.placement_id,
@@ -99,6 +105,53 @@ pub fn collectKittyPlacements(
         font.cell_height,
     );
     return placements.toOwnedSlice(alloc);
+}
+
+/// Rows of one virtual placement merged into the item at `index`.
+const PlaceholderSpan = struct { index: usize, last_row: i32 };
+
+/// Append the placeholder run `run` to the item of a span holding the run
+/// above it, so a virtual placement draws as one image instead of one image
+/// per row. Ghostty yields runs top to bottom, so spans ending more than one
+/// row up can no longer grow and are dropped. Returns whether `run` merged.
+fn extendPlaceholderSpan(
+    items: []KittyRenderItem,
+    spans: *std.ArrayList(PlaceholderSpan),
+    image_id: u32,
+    placement_id: u32,
+    run: KittyPlacementViewport,
+) bool {
+    var i: usize = 0;
+    while (i < spans.items.len) {
+        const span = &spans.items[i];
+        if (span.last_row < run.viewport_row - 1) {
+            _ = spans.swapRemove(i);
+            continue;
+        }
+        i += 1;
+        if (span.last_row != run.viewport_row - 1) continue;
+        const item = &items[span.index];
+        const merged = &item.viewport;
+        if (item.image_id != image_id or item.placement_id != placement_id or
+            merged.viewport_col != run.viewport_col or merged.offset_x != run.offset_x or
+            merged.pixel_width != run.pixel_width or
+            merged.source_x != run.source_x or merged.source_width != run.source_width) continue;
+        // Ghostty rounds each run's source origin and size separately, so
+        // the next row can start one image row early or late. Anything
+        // further off is a different part of the image, such as a repeated
+        // placeholder row.
+        const end = merged.source_y + merged.source_height;
+        if (run.source_y + 1 < end or run.source_y > end + 1) continue;
+
+        span.last_row = run.viewport_row;
+        merged.source_height = @max(end, run.source_y + run.source_height) - merged.source_y;
+        // Rows tile the destination, so the heights add up. Adding them
+        // rather than spanning rounded row origins keeps unscaled runs
+        // unscaled.
+        merged.pixel_height += run.pixel_height;
+        return true;
+    }
+    return false;
 }
 
 /// Intersect the viewport's source rect with the image, shrinking the
@@ -460,18 +513,83 @@ test "collect clamps placeholder source rects to the image" {
     try state.update(alloc, &terminal);
     const items = try collectKittyPlacements(&font, alloc, &terminal, &state);
     defer alloc.free(items);
-    try std.testing.expectEqual(@as(usize, 2), items.len);
 
-    // Ghostty rounds the bottom run to source rows 10..20; row 19 does
-    // not exist. It must stay an unscaled 9-row draw.
-    const bottom = for (items) |item| {
-        if (item.viewport.viewport_row == 2) break item.viewport;
+    // The two rows merge into one draw. Ghostty rounds the bottom run to
+    // source rows 10..20; row 19 does not exist. The merged draw must stay
+    // an unscaled 19-row draw.
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    const merged = items[0].viewport;
+    try std.testing.expectEqual(@as(i32, 1), merged.viewport_row);
+    try std.testing.expectEqual(@as(u32, 0), merged.source_y);
+    try std.testing.expectEqual(@as(u32, 19), merged.source_height);
+    try std.testing.expectEqual(@as(u32, 19), merged.pixel_height);
+    try std.testing.expectEqual(@as(u32, 10), merged.source_width);
+    try std.testing.expectEqual(@as(u32, 10), merged.pixel_width);
+}
+
+test "collect merges each virtual placement's placeholder rows into one item" {
+    const alloc = std.testing.allocator;
+    var font: Font = try .init(alloc, "monospace", 16, .{}, null);
+    defer font.deinit(alloc);
+    const rows = 42;
+    var terminal: vt.Terminal = try .init(std.testing.io, alloc, .{ .rows = rows, .cols = 5 });
+    defer terminal.deinit(alloc);
+    // 10px cells: a 21x350 image in a 3x40 grid scales by 8/7 to 24x400px.
+    terminal.width_px = terminal.cols * 10;
+    terminal.height_px = terminal.rows * 10;
+    terminal.modes.set(.grapheme_cluster, true);
+
+    const storage = &terminal.screens.active.kitty_images;
+    const pixels = try alloc.alloc(u8, 21 * 350 * 4);
+    @memset(pixels, 0xff);
+    try storage.addImage(std.testing.io, alloc, terminal.screens.active, .{
+        .id = 1,
+        .width = 21,
+        .height = 350,
+        .format = .rgba,
+        .data = .{ .complete = pixels },
+    });
+    try storage.addPlacement(std.testing.io, alloc, terminal.screens.active, 1, 1, .{
+        .location = .virtual,
+        .columns = 3,
+        .rows = 40,
+    });
+
+    // The first 40 row diacritics, from the kitty placeholder table.
+    const row_marks = [_]u21{
+        0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A,
+        0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357, 0x035B, 0x0363, 0x0364, 0x0365,
+        0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F,
+        0x0483, 0x0484, 0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+    };
+    try terminal.setAttribute(.{ .@"256_fg" = 1 });
+    // Rows 0..39 of the image, then row 0 again: the repeat starts a new
+    // item because it shows the top of the image, not the next rows.
+    for (0..rows - 1) |y| {
+        const mark = row_marks[y % row_marks.len];
+        terminal.screens.active.cursorAbsolute(0, @intCast(y));
+        var buf: [32]u8 = undefined;
+        try terminal.printString(try std.fmt.bufPrint(&buf, "\u{10EEEE}{u}\u{0305}\u{10EEEE}\u{10EEEE}", .{mark}));
+    }
+
+    var state: vt.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &terminal);
+    const items = try collectKittyPlacements(&font, alloc, &terminal, &state);
+    defer alloc.free(items);
+
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    const whole = for (items) |item| {
+        if (item.viewport.viewport_row == 0) break item.viewport;
     } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 10), bottom.source_y);
-    try std.testing.expectEqual(@as(u32, 9), bottom.source_height);
-    try std.testing.expectEqual(@as(u32, 9), bottom.pixel_height);
-    try std.testing.expectEqual(@as(u32, 10), bottom.source_width);
-    try std.testing.expectEqual(@as(u32, 10), bottom.pixel_width);
+    try std.testing.expectEqual(@as(u32, 0), whole.source_y);
+    try std.testing.expectEqual(@as(u32, 350), whole.source_height);
+    try std.testing.expectEqual(@as(u32, 400), whole.pixel_height);
+    const repeat = for (items) |item| {
+        if (item.viewport.viewport_row == rows - 2) break item.viewport;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0), repeat.source_y);
+    try std.testing.expectEqual(@as(u32, 10), repeat.pixel_height);
 }
 
 test "collect drops kitty placements with overflowing geometry" {

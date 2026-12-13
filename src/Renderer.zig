@@ -1337,15 +1337,25 @@ fn drawGpuKittyPlacement(
         .dest_height = viewport.pixel_height,
     };
     const slot = list.findImage(key) orelse slot: {
-        if (unscaled) {
+        const upload = if (unscaled) upload: {
             var rgba = try self.alloc.alloc(u8, @as(usize, viewport.source_width) * viewport.source_height * 4);
             defer self.alloc.free(rgba);
             if (!copyKittySourceRgba(&rgba, image, viewport)) return;
-            break :slot try list.uploadImage(key, rgba, viewport.source_width, viewport.source_height);
-        }
-        const scaled = try self.scaledKittyRgba(image, viewport) orelse return;
-        defer if (!scaled.cached) self.alloc.free(scaled.bytes);
-        break :slot try list.uploadImage(key, scaled.bytes, viewport.pixel_width, viewport.pixel_height);
+            break :upload list.uploadImage(key, rgba, viewport.source_width, viewport.source_height);
+        } else upload: {
+            const scaled = try self.scaledKittyRgba(image, viewport) orelse return;
+            defer if (!scaled.cached) self.alloc.free(scaled.bytes);
+            break :upload list.uploadImage(key, scaled.bytes, viewport.pixel_width, viewport.pixel_height);
+        };
+        break :slot upload catch |err| switch (err) {
+            // Every slot holds an image this frame draws. Leave this one
+            // out rather than fail the frame, which would end the app.
+            error.TooManyImages => {
+                log.warn("skipping kitty image {d}: all {d} GPU image slots are in use this frame", .{ image.id, GpuDrawList.max_images });
+                return;
+            },
+            else => |e| return e,
+        };
     };
     try canvas.drawImage(slot, viewport.pixel_width, viewport.pixel_height, dest_x, dest_y, background);
 }
@@ -3577,6 +3587,42 @@ test "render kitty unicode placeholder placement" {
         if (px == 0xffffffff) white_pixels += 1;
     }
     try std.testing.expect(white_pixels > 0);
+}
+
+test "gpu kitty render skips images beyond the slot limit" {
+    const alloc = std.testing.allocator;
+
+    var font: Font = try .init(alloc, "monospace", 16, .{}, null);
+    defer font.deinit(alloc);
+
+    const cols = 8;
+    const rows = 5;
+    var term: vt.Terminal = try .init(std.testing.io, alloc, .{ .cols = cols, .rows = rows });
+    defer term.deinit(alloc);
+    term.width_px = term.cols * font.cell_width;
+    term.height_px = term.rows * font.cell_height;
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+    const count = GpuDrawList.max_images + 1;
+    for (0..count) |i| {
+        var buf: [96]u8 = undefined;
+        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b[{d};{d}H\x1b_Ga=T,t=d,f=24,i={d},s=1,v=1,c=1,r=1,C=1,q=2;////\x1b\\", .{ i / cols + 1, i % cols + 1, i + 1 }));
+    }
+
+    var state: vt.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &term);
+    const items = try collectKittyPlacements(&font, alloc, &term, &state);
+    defer alloc.free(items);
+    try std.testing.expectEqual(@as(usize, count), items.len);
+
+    var renderer: Renderer = try .init(alloc, &font, .{});
+    defer renderer.deinit();
+    var list: GpuDrawList = .init(alloc);
+    defer list.deinit();
+    try renderer.drawWithKittyItems(&state, items, .gpu(&list, font.cell_width * cols, font.cell_height * rows));
+    try std.testing.expectEqual(@as(usize, GpuDrawList.max_images), list.image_uploads.items.len);
 }
 
 test "dirty row render matches full render" {
