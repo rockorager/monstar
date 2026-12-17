@@ -872,18 +872,83 @@ test "complete message is delivered before peer EOF" {
     try std.testing.expectError(error.ConnectionClosed, connection.nextMessage());
 }
 
+// Leave one millisecond for real poll timeouts, regardless of how long the
+// test process is descheduled between handshake steps.
+const AuthTestClock = struct {
+    started: bool = false,
+    expire_on_negotiation: ?posix.fd_t = null,
+
+    const vtable = blk: {
+        var table = std.Io.failing.vtable.*;
+        table.now = now;
+        break :blk table;
+    };
+
+    fn io(self: *AuthTestClock) std.Io {
+        return .{ .userdata = self, .vtable = &vtable };
+    }
+
+    fn now(ctx: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        std.debug.assert(clock == .awake);
+        const self: *AuthTestClock = @ptrCast(@alignCast(ctx.?));
+        if (!self.started) {
+            self.started = true;
+            return .zero;
+        }
+        // Advance on the actual request, independent of how many reads
+        // the client needed to parse the first reply.
+        if (self.expire_on_negotiation) |peer| {
+            var sent: [256]u8 = undefined;
+            const n = linux.recvfrom(peer, &sent, sent.len, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+            if (linux.errno(n) == .SUCCESS and std.mem.endsWith(u8, sent[0..n], "NEGOTIATE_UNIX_FD\r\n"))
+                return .fromNanoseconds(std.time.ns_per_s);
+        }
+        return .fromNanoseconds(999 * std.time.ns_per_ms);
+    }
+};
+
 test "authentication times out for silent and stalled peers" {
     for ([_][]const u8{ "", "OK partial", "OK bus\r\n" }) |reply| {
         const pair = try testSocketConnection(std.testing.allocator);
         var connection = pair[0];
         defer connection.deinit();
         defer _ = linux.close(pair[1]);
-        // Session sockets are still blocking during authentication. Cover no
-        // reply, a partial line, and a stall during Unix FD negotiation.
-        try std.testing.expectEqual(.SUCCESS, linux.errno(linux.fcntl(connection.fd, linux.F.SETFL, 0)));
+        var clock: AuthTestClock = .{};
+        connection.io = clock.io();
+        connection.unix_fd_enabled = false;
+        errdefer std.debug.print("authentication peer sent: {any}\n", .{reply});
         if (reply.len > 0) try std.testing.expectEqual(reply.len, linux.write(pair[1], reply.ptr, reply.len));
         try std.testing.expectError(error.Timeout, connection.authenticate());
+
+        // A premature timeout could leave the partial reply unread or skip
+        // negotiation entirely. Check both sides of the socket.
+        var sent: [256]u8 = undefined;
+        try std.testing.expectError(error.WouldBlock, posix.read(connection.fd, &sent));
+        const n = try posix.read(pair[1], &sent);
+        try std.testing.expect(std.mem.startsWith(u8, sent[0..n], "\x00AUTH EXTERNAL "));
+        const end = std.mem.indexOf(u8, sent[0..n], "\r\n") orelse return error.MissingAuthTerminator;
+        const expected: []const u8 = if (std.mem.endsWith(u8, reply, "\r\n")) "NEGOTIATE_UNIX_FD\r\n" else "";
+        try std.testing.expectEqualStrings(expected, sent[end + 2 .. n]);
     }
+}
+
+test "authentication shares one deadline across Unix FD negotiation" {
+    const pair = try testSocketConnection(std.testing.allocator);
+    var connection = pair[0];
+    defer connection.deinit();
+    defer _ = linux.close(pair[1]);
+    var clock: AuthTestClock = .{ .expire_on_negotiation = pair[1] };
+    connection.io = clock.io();
+    connection.unix_fd_enabled = false;
+    const reply = "OK bus\r\nAGREE_UNIX_FD\r\n";
+    try std.testing.expectEqual(reply.len, linux.write(pair[1], reply.ptr, reply.len));
+    try std.testing.expectError(error.Timeout, connection.authenticate());
+    try std.testing.expect(!connection.unix_fd_enabled);
+    var buf: [256]u8 = undefined;
+    const n = try posix.read(pair[1], &buf);
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..n], "NEGOTIATE_UNIX_FD\r\n"));
+    const unread = try posix.read(connection.fd, &buf);
+    try std.testing.expectEqualStrings("AGREE_UNIX_FD\r\n", buf[0..unread]);
 }
 
 test "authentication times out under write backpressure" {
@@ -891,6 +956,8 @@ test "authentication times out under write backpressure" {
     var connection = pair[0];
     defer connection.deinit();
     defer _ = linux.close(pair[1]);
+    var clock: AuthTestClock = .{};
+    connection.io = clock.io();
     var fill: [4096]u8 = @splat(0);
     while (true) {
         const rc = linux.write(connection.fd, &fill, fill.len);
@@ -898,6 +965,7 @@ test "authentication times out under write backpressure" {
         try std.testing.expectEqual(.SUCCESS, linux.errno(rc));
         try std.testing.expect(rc > 0);
     }
+    // Even a blocking descriptor must not let a full send buffer stall startup.
     try std.testing.expectEqual(.SUCCESS, linux.errno(linux.fcntl(connection.fd, linux.F.SETFL, 0)));
     try std.testing.expectError(error.Timeout, connection.authenticate());
 }
