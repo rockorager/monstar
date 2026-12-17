@@ -9198,6 +9198,18 @@ test "search backspace removes one UTF-8 codepoint" {
     try std.testing.expect(!truncateLastUtf8(&query));
 }
 
+// Allocate multiple pages up front: growing history one line at a time
+// makes Ghostty recheck the whole growing page on every line in Debug.
+const search_test_grid: vt.Terminal.Options = .{ .cols = 80, .rows = 1024, .max_scrollback_bytes = 1_000_000 };
+
+fn shrinkSearchTestGrid(term: *vt.Terminal, rows: u16) !void {
+    // Keep trailing blank rows from being trimmed instead of scrolling.
+    term.setCursorPos(term.rows, 1);
+    try term.resize(std.testing.allocator, .{ .cols = term.cols, .rows = rows });
+    const pages = &term.screens.active.pages;
+    try std.testing.expect(pages.getTopLeft(.active).node != pages.pages.first.?);
+}
+
 test "search Enter waits for results without blocking and can be cancelled or edited" {
     const alloc = std.testing.allocator;
     const Case = enum { active, history, missing, cancel, edit };
@@ -9205,14 +9217,14 @@ test "search Enter waits for results without blocking and can be cancelled or ed
         const app = try alloc.create(App);
         defer alloc.destroy(app);
         app.alloc = alloc;
-        app.term = try .init(std.testing.io, alloc, .{ .cols = 24, .rows = 3, .max_scrollback_bytes = 1_000_000 });
+        var grid = search_test_grid;
+        if (case == .active) grid.rows = 3;
+        app.term = try .init(std.testing.io, alloc, grid);
         defer app.term.deinit(alloc);
         var stream = app.term.vtStream();
         defer stream.deinit();
         stream.nextSlice("prefix needle suffix\r\n");
-        if (case != .active) {
-            for (0..2000) |_| stream.nextSlice("unrelated history\r\n");
-        }
+        if (case != .active) try shrinkSearchTestGrid(&app.term, 3);
         app.search = try .init(&app.term);
         defer if (app.search) |*search| search.deinit(alloc, &app.term);
         app.search_fd = try createTimerFd();
@@ -9464,21 +9476,23 @@ test "search match mask includes every visible result" {
 
 test "search match mask includes overscan across a page boundary" {
     const alloc = std.testing.allocator;
-    var term: vt.Terminal = try .init(std.testing.io, alloc, .{ .cols = 10, .rows = 2, .max_scrollback_bytes = 1_000_000 });
+    var term: vt.Terminal = try .init(std.testing.io, alloc, search_test_grid);
     defer term.deinit(alloc);
     var stream = term.vtStream();
     defer stream.deinit();
     const pages = &term.screens.active.pages;
-    const capacity = pages.pages.first.?.capacity().rows;
-    for (0..@as(usize, capacity) + 3) |_| stream.nextSlice("hit\r\n");
+    // Cursor positions are one-based. Only the third hit is on the next page.
+    term.setCursorPos(pages.pages.first.?.rows() - 1, 1);
+    stream.nextSlice("hit\r\nhit\r\nhit");
+    try shrinkSearchTestGrid(&term, 2);
     const first = pages.pages.first.?;
-    try std.testing.expect(first.next != null);
     pages.scroll(.{ .pin = .{ .node = first, .y = first.rows() - 2, .x = 0 } });
     try std.testing.expect(pages.getTopLeft(.viewport).down(2).?.node != first);
-    var mask = try searchMatchMask(alloc, term.screens.active, "hit", 3, 10);
+    var mask = try searchMatchMask(alloc, term.screens.active, "hit", 3, term.cols);
     defer mask.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 30), mask.items.len);
-    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false, false, false, false, false }, mask.items[20..30]);
+    var expected: [3 * search_test_grid.cols]bool = @splat(false);
+    for (0..3) |y| @memset(expected[y * term.cols ..][0..3], true);
+    try std.testing.expectEqualSlices(bool, &expected, mask.items);
 }
 
 test "stopping the read pipeline preserves final PTY output" {
