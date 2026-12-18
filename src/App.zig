@@ -308,6 +308,7 @@ scrollbar_fade_elapsed_ms: u16,
 scrollbar_reveal_hovered: bool,
 scrollbar_hovered: bool,
 scrollbar_drag: ?ScrollbarDrag,
+middle_autoscroll: ?MiddleAutoscroll,
 /// Pointer position in logical surface coordinates.
 pointer_x: f64,
 pointer_y: f64,
@@ -422,12 +423,28 @@ const fling_max_velocity = 8000.0;
 const wheel_scroll_time_constant_ms = 25.0;
 const velocity_smoothing = 0.75;
 const scroll_velocity_timeout_ms = 200;
+/// Middle-button hold-and-drag autoscroll tuning (logical pixels / px/s).
+const autoscroll_deadzone = 8.0;
+const autoscroll_linear_speed = 2.0;
+const autoscroll_quadratic_speed = 0.08;
+const autoscroll_max_velocity = fling_max_velocity;
+/// Cap PTY-forwarded scroll rate (mouse wheel / arrow keys) so apps like tmux
+/// and nvim do not queue a repaint backlog on large drags.
+const autoscroll_pty_max_lines_per_sec = 300.0;
 
 const ScrollTarget = enum { viewport, keys, application };
 
 const ScrollbarDrag = struct {
     grab_offset: f64,
     screen: vt.ScreenSet.Key,
+};
+
+const MiddleAutoscroll = struct {
+    origin_x: f64,
+    origin_y: f64,
+    /// True once vertical travel passed `autoscroll_deadzone`; release then
+    /// stops scrolling instead of pasting the primary selection.
+    active: bool = false,
 };
 
 const ScrollbarGeometry = struct {
@@ -922,6 +939,7 @@ pub fn init(
         .scrollbar_reveal_hovered = false,
         .scrollbar_hovered = false,
         .scrollbar_drag = null,
+        .middle_autoscroll = null,
         .pointer_x = 0,
         .pointer_y = 0,
         .pointer_inside = false,
@@ -3430,6 +3448,12 @@ fn syncCursorShape(self: *App) void {
 }
 
 fn currentCursorShape(self: *App) Window.CursorShape {
+    if (self.activeMiddleAutoscroll()) |scroll| {
+        const dy = self.pointer_y - scroll.origin_y;
+        if (dy < -autoscroll_deadzone) return .n_resize;
+        if (dy > autoscroll_deadzone) return .s_resize;
+        return .ns_resize;
+    }
     if (self.scrollbar_hovered or self.scrollbar_drag != null or self.scrollbarThumbHit() != null) return .default;
     if (self.hoveredLinkUri() != null) return .pointer;
     if (self.mouse_shape_explicit) return cursorShapeFromMouseShape(self.term.mouse_shape);
@@ -3662,6 +3686,7 @@ test "clipboard-read policies answer OSC 52 reads while a selection is offered" 
         app.mouse_shape_explicit = false;
         app.scrollbar_hovered = false;
         app.scrollbar_drag = null;
+        app.middle_autoscroll = null;
         app.scrollbar_alpha = 0;
         app.async_generation = 0;
         app.async_force_full = false;
@@ -3816,6 +3841,7 @@ test "mode 2031 reports only on query, not when enabled or restored" {
     app.mouse_shape_explicit = false;
     app.scrollbar_hovered = false;
     app.scrollbar_drag = null;
+    app.middle_autoscroll = null;
     app.scrollbar_alpha = 0;
 
     // Shells such as fish enable 2031 at every prompt; an unsolicited
@@ -3947,6 +3973,10 @@ fn pointerEvent(ctx: *anyopaque, event: wl.Pointer.Event) void {
             self.pointer_y = motion.surface_y.toDouble();
             if (self.modal != null) return;
             self.updateDragPress();
+            if (self.middle_autoscroll != null) {
+                self.updateMiddleAutoscroll();
+                return;
+            }
             if (self.scrollbar_drag != null) {
                 self.dragScrollbar();
                 return;
@@ -3995,6 +4025,7 @@ fn pointerEvent(ctx: *anyopaque, event: wl.Pointer.Event) void {
             // Releases still finish gestures that began before the modal.
             if (self.modal != null and button.state == .pressed) return;
             if (button.state == .pressed) self.stopFling();
+            if (button.button != 274 and button.state == .pressed) _ = self.finishMiddleAutoscroll();
             if (button.button == 272) { // BTN_LEFT
                 if (button.state == .released) self.endDragPress();
                 if (button.state == .pressed and self.beginScrollbarDrag()) return;
@@ -4051,13 +4082,27 @@ fn pointerEvent(ctx: *anyopaque, event: wl.Pointer.Event) void {
                 if (button.state == .released and self.finishLinkPress(button.button)) return;
             }
 
+            if (button.button == 274) { // BTN_MIDDLE
+                switch (button.state) {
+                    .pressed => if (self.scrollbar_drag == null) {
+                        self.stopFling();
+                        self.stopWheelScroll();
+                        self.middle_autoscroll = .{ .origin_x = self.pointer_x, .origin_y = self.pointer_y };
+                    },
+                    .released => if (self.middle_autoscroll != null) {
+                        const scrolled = self.finishMiddleAutoscroll();
+                        if (!scrolled and self.modal == null and self.config.middle_click_paste) {
+                            self.beginPaste(.primary);
+                        }
+                    },
+                    else => {},
+                }
+                return;
+            }
+
             if (reporting and mouse_button != null) {
                 self.forwardMouseButton(button, mouse_button.?);
                 return;
-            }
-            if (button.button == 274 and button.state == .pressed) {
-                // BTN_MIDDLE: paste the primary selection.
-                self.beginPaste(.primary);
             }
         },
         .axis_source => |source| self.scroll_source = source.axis_source,
@@ -4069,6 +4114,7 @@ fn pointerEvent(ctx: *anyopaque, event: wl.Pointer.Event) void {
         .axis_relative_direction => {},
         .leave => {
             self.endDragPress();
+            _ = self.finishMiddleAutoscroll();
             self.pointer_inside = false;
             self.syncScrollbarHover();
             self.syncHoveredLink(false);
@@ -4086,8 +4132,8 @@ fn pointerSurfacePhysical(self: *const App) struct { x: f64, y: f64 } {
 
 fn scrollbarPointerEligible(self: *App) bool {
     if (!self.pointer_inside or self.term.screens.active_key != .primary or
-        self.scrollbar_drag != null or self.selecting or self.mouse_button != null or
-        self.link_press != null)
+        self.scrollbar_drag != null or self.activeMiddleAutoscroll() != null or self.selecting or
+        self.mouse_button != null or self.link_press != null)
     {
         return false;
     }
@@ -4222,6 +4268,7 @@ fn pinAtPointer(self: *App) ?vt.Pin {
 /// padding must not clamp to a clickable edge cell.
 fn linkCellAtPointer(self: *App) ?vt.Coordinate {
     if (!self.pointer_inside) return null;
+    if (self.activeMiddleAutoscroll() != null) return null;
     if (self.scrollbar_hovered or self.scrollbar_drag != null or self.scrollbarThumbHit() != null) return null;
     const scale: f64 = @as(f64, @floatFromInt(self.window.scale120)) / 120.0;
     const px = self.pointer_x * scale;
@@ -4441,6 +4488,7 @@ fn openModal(self: *App, content: Modal.Content, action: ModalAction, arm_delay_
         return;
     }
     self.modal = .{ .modal = modal.?, .action = action, .armed_at_ns = monotonicNs() + arm_delay_ns };
+    _ = self.finishMiddleAutoscroll();
     self.cancelLinkPress();
     self.syncHoveredLink(true);
     self.requestFullAsyncRedraw();
@@ -5741,6 +5789,7 @@ fn syncScrollTarget(self: *App) void {
     // particular, raw precision pixels must not acquire the new scale.
     self.stopFling();
     self.stopWheelScroll();
+    _ = self.finishMiddleAutoscroll();
     self.resetScrollVelocity();
     self.scroll_pixels = 0;
     self.scroll_offset = 0;
@@ -5796,9 +5845,7 @@ fn finishScrollFrame(self: *App) void {
     {
         self.scrollViewportPixels();
     } else if (self.scroll_pixels != 0) {
-        // Logical pixels per row: physical cell height descaled.
-        const cell: f64 = @as(f64, @floatFromInt(self.font.cell_height)) * 120.0 /
-            @as(f64, @floatFromInt(self.window.scale120));
+        const cell = self.logicalCellHeight();
         const multiplier = self.precisionScrollScale();
         const pixels = self.scroll_pixels * multiplier;
         const whole = @divTrunc(pixels, cell);
@@ -5825,9 +5872,13 @@ fn finishScrollFrame(self: *App) void {
 
 /// Keep the viewport on the first partially visible row, with a nonnegative
 /// remainder. Clamping discards edge overshoot so reversing responds at once.
-fn scrollViewportPixels(self: *App) void {
-    const cell = @as(f64, @floatFromInt(self.font.cell_height)) * 120.0 /
+fn logicalCellHeight(self: *const App) f64 {
+    return @as(f64, @floatFromInt(self.font.cell_height)) * 120.0 /
         @as(f64, @floatFromInt(self.window.scale120));
+}
+
+fn scrollViewportPixels(self: *App) void {
+    const cell = self.logicalCellHeight();
     const multiplier = self.precisionScrollScale();
     const pixels = self.scroll_pixels * multiplier;
     // Tolerate float drift so eased steps summing to whole rows land on them.
@@ -5891,44 +5942,110 @@ fn resetScrollVelocity(self: *App) void {
     self.last_scroll_time_ms = null;
 }
 
+fn activeMiddleAutoscroll(self: *const App) ?MiddleAutoscroll {
+    const scroll = self.middle_autoscroll orelse return null;
+    return if (scroll.active) scroll else null;
+}
+
+fn scrollTimerNeeded(self: *const App) bool {
+    return self.fling_active or self.wheel_scroll_pixels != 0 or self.activeMiddleAutoscroll() != null;
+}
+
+fn armScrollTimer(self: *App, context: []const u8) bool {
+    const interval = timespecFromNs(fling_interval_ms * std.time.ns_per_ms);
+    return setTimer(self.fling_fd, .{ .it_value = interval, .it_interval = interval }, context);
+}
+
+fn disarmScrollTimerIfIdle(self: *App, context: []const u8) void {
+    if (!self.scrollTimerNeeded()) _ = setTimer(self.fling_fd, disarmed_timer, context);
+}
+
 fn startFling(self: *App) void {
     if (!self.config.inertial_scrolling) return;
     const velocity = std.math.clamp(self.scroll_velocity, -fling_max_velocity, fling_max_velocity);
     if (@abs(velocity) < fling_start_velocity) return;
-
-    const interval = timespecFromNs(fling_interval_ms * std.time.ns_per_ms);
-    const spec: std.os.linux.itimerspec = .{ .it_value = interval, .it_interval = interval };
-    if (!setTimer(self.fling_fd, spec, "fling")) return;
+    if (!self.armScrollTimer("fling")) return;
     self.fling_velocity = velocity;
     self.fling_active = true;
+}
+
+/// Vertical autoscroll velocity in logical pixels per second for pointer
+/// displacement `dy` from the press origin.
+fn autoscrollVelocity(dy: f64) f64 {
+    const abs_dy = @abs(dy);
+    if (abs_dy <= autoscroll_deadzone) return 0;
+    const dist = abs_dy - autoscroll_deadzone;
+    const speed = @min(
+        dist * autoscroll_linear_speed + dist * dist * autoscroll_quadratic_speed,
+        autoscroll_max_velocity,
+    );
+    return if (dy < 0) -speed else speed;
+}
+
+fn updateMiddleAutoscroll(self: *App) void {
+    const autoscroll = &(self.middle_autoscroll orelse return);
+    if (!autoscroll.active) {
+        if (@abs(self.pointer_y - autoscroll.origin_y) <= autoscroll_deadzone) return;
+        self.stopFling();
+        self.stopWheelScroll();
+        if (!self.armScrollTimer("autoscroll")) {
+            self.middle_autoscroll = null;
+            return;
+        }
+        autoscroll.active = true;
+        self.syncScrollbarHover();
+        self.syncHoveredLink(false);
+    }
+    self.syncCursorShape();
+}
+
+/// End an armed or active middle-button gesture. Returns whether autoscroll
+/// had activated, so release skips primary-selection paste after scrolling.
+fn finishMiddleAutoscroll(self: *App) bool {
+    const autoscroll = self.middle_autoscroll orelse return false;
+    self.middle_autoscroll = null;
+    if (!autoscroll.active) return false;
+    self.disarmScrollTimerIfIdle("autoscroll");
+    self.syncScrollbarHover();
+    self.syncHoveredLink(false);
+    self.syncCursorShape();
+    return true;
+}
+
+fn stepMiddleAutoscroll(self: *App, dt_ms: f64) void {
+    const scroll = self.activeMiddleAutoscroll() orelse return;
+    var velocity = autoscrollVelocity(self.pointer_y - scroll.origin_y);
+    if (velocity == 0) return;
+    if (self.scroll_target != .viewport) {
+        const max_velocity = autoscroll_pty_max_lines_per_sec * self.logicalCellHeight();
+        velocity = std.math.clamp(velocity, -max_velocity, max_velocity);
+    }
+    self.scroll_pixels += velocity * dt_ms / 1000.0 / self.precisionScrollScale();
+    self.finishScrollFrame();
 }
 
 fn stopFling(self: *App) void {
     if (!self.fling_active) return;
     self.fling_active = false;
-    if (self.wheel_scroll_pixels == 0) _ = setTimer(self.fling_fd, disarmed_timer, "fling");
+    self.disarmScrollTimerIfIdle("fling");
 }
 
 /// Queue wheel movement in viewport rows for easing onto the viewport. A
 /// reversal drops the unfinished distance so the new direction responds at once.
 fn queueWheelScroll(self: *App, rows: f64) void {
     std.debug.assert(self.scroll_target == .viewport);
-    const cell = @as(f64, @floatFromInt(self.font.cell_height)) * 120.0 /
-        @as(f64, @floatFromInt(self.window.scale120));
-    const pixels = rows * cell;
-    const armed = self.fling_active or self.wheel_scroll_pixels != 0;
+    const pixels = rows * self.logicalCellHeight();
+    const armed = self.scrollTimerNeeded();
     if (self.wheel_scroll_pixels * pixels < 0) self.wheel_scroll_pixels = 0;
     self.wheel_scroll_pixels += pixels;
     if (armed or self.wheel_scroll_pixels == 0) return;
-    const interval = timespecFromNs(fling_interval_ms * std.time.ns_per_ms);
-    const spec: std.os.linux.itimerspec = .{ .it_value = interval, .it_interval = interval };
-    if (!setTimer(self.fling_fd, spec, "wheel scroll")) self.wheel_scroll_pixels = 0;
+    if (!self.armScrollTimer("wheel scroll")) self.wheel_scroll_pixels = 0;
 }
 
 fn stopWheelScroll(self: *App) void {
     if (self.wheel_scroll_pixels == 0) return;
     self.wheel_scroll_pixels = 0;
-    if (!self.fling_active) _ = setTimer(self.fling_fd, disarmed_timer, "wheel scroll");
+    self.disarmScrollTimerIfIdle("wheel scroll");
 }
 
 /// Move the share of queued wheel distance that an exponential ease covers in
@@ -5937,9 +6054,7 @@ fn stepWheelScroll(self: *App, dt_ms: f64) void {
     var step = self.wheel_scroll_pixels * (1 - @exp(-dt_ms / wheel_scroll_time_constant_ms));
     if (@abs(self.wheel_scroll_pixels - step) < 0.5) step = self.wheel_scroll_pixels;
     self.wheel_scroll_pixels -= step;
-    if (self.wheel_scroll_pixels == 0 and !self.fling_active) {
-        _ = setTimer(self.fling_fd, disarmed_timer, "wheel scroll");
-    }
+    self.disarmScrollTimerIfIdle("wheel scroll");
     self.scroll_pixels += step / self.precisionScrollScale();
     self.finishScrollFrame();
 }
@@ -5949,6 +6064,7 @@ fn fireFling(self: *App) void {
     const expirations = readTimer(self.fling_fd) orelse return;
     const dt_ms: f64 = @floatFromInt(fling_interval_ms * expirations);
     if (self.wheel_scroll_pixels != 0) self.stepWheelScroll(dt_ms);
+    if (self.activeMiddleAutoscroll() != null) self.stepMiddleAutoscroll(dt_ms);
     if (!self.fling_active) return;
 
     self.scroll_pixels += self.fling_velocity * dt_ms / 1000.0 / self.precisionScrollScale();
@@ -5998,6 +6114,7 @@ test "wheel frames route reports, viewport movement, and keys without sharing re
     app.fling_fd = try createTimerFd();
     defer _ = std.os.linux.close(app.fling_fd);
     app.scrollbar_drag = null;
+    app.middle_autoscroll = null;
     app.scrollbar_hovered = false;
     app.scrollbar_reveal_hovered = false;
     app.scrollbar_alpha = 0;
@@ -6007,6 +6124,10 @@ test "wheel frames route reports, viewport movement, and keys without sharing re
     app.modal = null;
     app.link_active = false;
     app.link_checked_cell = null;
+    app.link_press = null;
+    app.drag_press = null;
+    app.clipboard = .init(alloc, null, null);
+    defer app.clipboard.deinit();
     app.scroll_offset = 0;
     app.fling_active = false;
     app.wheel_scroll_pixels = 0;
@@ -6301,6 +6422,57 @@ test "wheel frames route reports, viewport movement, and keys without sharing re
     app.fireFling();
     try std.testing.expectEqual(@as(f64, 0), app.wheel_scroll_pixels);
     try std.testing.expectEqualStrings("", app.write_queue.items[1..]);
+
+    // Middle-click autoscroll: quick click stays inactive; drag activates,
+    // updates cursor, and routes to viewport, alternate screen, and apps.
+    stream.nextSlice("\x1b[?1000l");
+    app.syncScrollTarget();
+    app.term.screens.active.pages.scroll(.active);
+    const bottom_offset = app.term.screens.active.pages.scrollbar().offset;
+    app.pointer_inside = true;
+    app.pointer_x = 50;
+    app.pointer_y = 30;
+
+    pointerEvent(app, .{ .button = .{ .serial = 1, .time = 10, .button = 274, .state = .pressed } });
+    pointerEvent(app, .{ .motion = .{ .time = 15, .surface_x = .fromDouble(50), .surface_y = .fromDouble(35) } });
+    try std.testing.expect(app.activeMiddleAutoscroll() == null);
+    try std.testing.expectEqual(Window.CursorShape.text, app.window.cursor_shape);
+    pointerEvent(app, .{ .button = .{ .serial = 2, .time = 20, .button = 274, .state = .released } });
+
+    pointerEvent(app, .{ .motion = .{ .time = 25, .surface_x = .fromDouble(50), .surface_y = .fromDouble(30) } });
+    pointerEvent(app, .{ .button = .{ .serial = 3, .time = 30, .button = 274, .state = .pressed } });
+    pointerEvent(app, .{ .motion = .{ .time = 35, .surface_x = .fromDouble(50), .surface_y = .fromDouble(0) } });
+    try std.testing.expectEqual(Window.CursorShape.n_resize, app.window.cursor_shape);
+    app.stepMiddleAutoscroll(200);
+    try std.testing.expect(app.term.screens.active.pages.scrollbar().offset < bottom_offset);
+    pointerEvent(app, .{ .motion = .{ .time = 40, .surface_x = .fromDouble(50), .surface_y = .fromDouble(32) } });
+    try std.testing.expectEqual(Window.CursorShape.ns_resize, app.window.cursor_shape);
+    pointerEvent(app, .{ .motion = .{ .time = 45, .surface_x = .fromDouble(50), .surface_y = .fromDouble(80) } });
+    try std.testing.expectEqual(Window.CursorShape.s_resize, app.window.cursor_shape);
+    pointerEvent(app, .{ .button = .{ .serial = 4, .time = 50, .button = 274, .state = .released } });
+    try std.testing.expectEqual(Window.CursorShape.text, app.window.cursor_shape);
+
+    stream.nextSlice("\x1b[?1049h");
+    app.syncScrollTarget();
+    app.write_queue.shrinkRetainingCapacity(1);
+    pointerEvent(app, .{ .motion = .{ .time = 60, .surface_x = .fromDouble(50), .surface_y = .fromDouble(30) } });
+    pointerEvent(app, .{ .button = .{ .serial = 5, .time = 65, .button = 274, .state = .pressed } });
+    pointerEvent(app, .{ .motion = .{ .time = 70, .surface_x = .fromDouble(50), .surface_y = .fromDouble(80) } });
+    app.stepMiddleAutoscroll(200);
+    try std.testing.expect(std.mem.indexOf(u8, app.write_queue.items[1..], "\x1b[B") != null);
+    pointerEvent(app, .{ .button = .{ .serial = 6, .time = 75, .button = 274, .state = .released } });
+
+    stream.nextSlice("\x1b[?1000h\x1b[?1006h");
+    app.syncScrollTarget();
+    app.write_queue.shrinkRetainingCapacity(1);
+    pointerEvent(app, .{ .motion = .{ .time = 80, .surface_x = .fromDouble(25), .surface_y = .fromDouble(30) } });
+    pointerEvent(app, .{ .button = .{ .serial = 7, .time = 85, .button = 274, .state = .pressed } });
+    try std.testing.expectEqual(@as(usize, 1), app.write_queue.items.len);
+    pointerEvent(app, .{ .motion = .{ .time = 90, .surface_x = .fromDouble(120), .surface_y = .fromDouble(1000) } });
+    app.stepMiddleAutoscroll(100);
+    // Anchored at origin cell (col 3, row 2) and capped at autoscroll_pty_max_lines_per_sec.
+    try std.testing.expectEqual(@as(usize, 30), std.mem.count(u8, app.write_queue.items[1..], "\x1b[<65;3;2M"));
+    pointerEvent(app, .{ .button = .{ .serial = 8, .time = 95, .button = 274, .state = .released } });
 }
 
 test "scroll velocity expires across a pause before motion resumes" {
@@ -6331,6 +6503,7 @@ test "application fling threshold ignores precision configuration" {
     app.fling_fd = try createTimerFd();
     defer _ = std.os.linux.close(app.fling_fd);
     app.wheel_scroll_pixels = 0;
+    app.middle_autoscroll = null;
     for ([_]f64{ 0.01, 1, 10_000 }) |multiplier| {
         app.config.mouse_scroll_multiplier.precision = multiplier;
         for ([_]f64{ -4, -1, 1, 4 }) |pixels| {
@@ -6569,12 +6742,16 @@ fn scrollLines(self: *App, lines_down: i32) void {
         // hands control back to the application, so drop it.
         self.clearSelection();
         const button: vt.input.MouseButton = if (lines_down < 0) .four else .five;
+        const pos = if (self.activeMiddleAutoscroll()) |scroll|
+            self.surfacePosPhysical(scroll.origin_x, scroll.origin_y)
+        else
+            self.pointerPosPhysical();
         for (0..lines_abs) |_| {
             self.sendMouseEvent(.{
                 .action = .press,
                 .button = button,
                 .mods = self.keyboard.currentMods(),
-                .pos = self.pointerPosPhysical(),
+                .pos = pos,
             });
         }
         return;
@@ -6636,13 +6813,17 @@ fn cellIndex(pos: f32, padding: u32, cell_size: u32, count: u16) u16 {
     return @intFromFloat(std.math.clamp(cell, 0, @as(f32, @floatFromInt(count -| 1))));
 }
 
-/// Pointer position in physical (buffer) pixels, as mouse encoding expects.
-fn pointerPosPhysical(self: *App) vt.input.MouseEncodeEvent.Pos {
+/// Surface position in physical (buffer) pixels, as mouse encoding expects.
+fn surfacePosPhysical(self: *const App, x: f64, y: f64) vt.input.MouseEncodeEvent.Pos {
     const scale: f64 = @as(f64, @floatFromInt(self.window.scale120)) / 120.0;
     return .{
-        .x = @floatCast(self.pointer_x * scale),
-        .y = @floatCast(self.pointer_y * scale),
+        .x = @floatCast(x * scale),
+        .y = @floatCast(y * scale),
     };
+}
+
+fn pointerPosPhysical(self: *App) vt.input.MouseEncodeEvent.Pos {
+    return self.surfacePosPhysical(self.pointer_x, self.pointer_y);
 }
 
 /// Window keyboard delegate: track xkb state and encode key presses
@@ -7689,6 +7870,7 @@ test "fixed shortcuts consume repeats and releases only with matching modifiers"
     app.fling_active = false;
     app.scroll_offset = 0;
     app.wheel_scroll_pixels = 0;
+    app.middle_autoscroll = null;
     app.selection_gesture = .init;
     app.selection_autoscroll_fd = try createTimerFd();
     defer _ = linux.close(app.selection_autoscroll_fd);
@@ -9233,6 +9415,7 @@ test "search Enter waits for results without blocking and can be cancelled or ed
         defer _ = std.os.linux.close(app.scrollbar_fd);
         app.scrollbar_alpha = 0;
         app.scrollbar_drag = null;
+        app.middle_autoscroll = null;
         app.scrollbar_hovered = false;
         app.scrollbar_reveal_hovered = false;
         app.scroll_offset = 0;
