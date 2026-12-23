@@ -27,6 +27,7 @@ pub fn init(
     cell_width: u31,
     cell_height: u31,
     requested: Padding,
+    balance: bool,
 ) TerminalLayout {
     std.debug.assert(cell_width > 0 and cell_height > 0);
 
@@ -44,21 +45,23 @@ pub fn init(
     ));
     const grid_width = @min(surface_width - horizontal.before, @as(u31, columns) * cell_width);
     const grid_height = @min(surface_height - vertical.before, @as(u31, rows) * cell_height);
+    const left = horizontal.before + if (balance) (available_width -| grid_width) / 2 else 0;
+    const top = vertical.before + if (balance) (available_height -| grid_height) / 2 else 0;
 
     return .{
         .surface_width = surface_width,
         .surface_height = surface_height,
-        .grid_x = horizontal.before,
-        .grid_y = vertical.before,
+        .grid_x = left,
+        .grid_y = top,
         .grid_width = grid_width,
         .grid_height = grid_height,
         .columns = columns,
         .rows = rows,
         .padding = .{
-            .top = vertical.before,
-            .right = surface_width - horizontal.before - grid_width,
-            .bottom = surface_height - vertical.before - grid_height,
-            .left = horizontal.before,
+            .top = top,
+            .right = surface_width - left - grid_width,
+            .bottom = surface_height - top - grid_height,
+            .left = left,
         },
     };
 }
@@ -79,7 +82,7 @@ fn fitPadding(surface: u31, cell: u31, before: u31, after: u31) struct { before:
 }
 
 test "layout keeps requested padding and puts cell remainder at the end" {
-    const layout = init(105, 86, 10, 20, .{ .left = 4, .right = 6, .top = 2, .bottom = 3 });
+    const layout = init(105, 86, 10, 20, .{ .left = 4, .right = 6, .top = 2, .bottom = 3 }, false);
     try std.testing.expectEqual(@as(u16, 9), layout.columns);
     try std.testing.expectEqual(@as(u16, 4), layout.rows);
     try std.testing.expectEqual(@as(u31, 4), layout.grid_x);
@@ -89,8 +92,24 @@ test "layout keeps requested padding and puts cell remainder at the end" {
     try std.testing.expectEqual(Padding{ .left = 4, .right = 11, .top = 2, .bottom = 4 }, layout.padding);
 }
 
+test "layout balances cell remainder across opposing edges" {
+    const even = init(1068, 1870, 11, 26, .{ .left = 14, .right = 14, .top = 14, .bottom = 14 }, true);
+    try std.testing.expectEqual(@as(u16, 94), even.columns);
+    try std.testing.expectEqual(@as(u16, 70), even.rows);
+    try std.testing.expectEqual(@as(u31, 17), even.grid_x);
+    try std.testing.expectEqual(@as(u31, 25), even.grid_y);
+    try std.testing.expectEqual(Padding{ .left = 17, .right = 17, .top = 25, .bottom = 25 }, even.padding);
+
+    const odd = init(105, 86, 10, 20, .{ .left = 4, .right = 6, .top = 2, .bottom = 3 }, true);
+    try std.testing.expectEqual(@as(u16, 9), odd.columns);
+    try std.testing.expectEqual(@as(u16, 4), odd.rows);
+    try std.testing.expectEqual(@as(u31, 6), odd.grid_x);
+    try std.testing.expectEqual(@as(u31, 2), odd.grid_y);
+    try std.testing.expectEqual(Padding{ .left = 6, .right = 9, .top = 2, .bottom = 4 }, odd.padding);
+}
+
 test "layout reduces excessive padding to retain a cell" {
-    const layout = init(20, 20, 10, 10, .{ .left = 30, .right = 10, .top = 50, .bottom = 50 });
+    const layout = init(20, 20, 10, 10, .{ .left = 30, .right = 10, .top = 50, .bottom = 50 }, false);
     try std.testing.expectEqual(@as(u16, 1), layout.columns);
     try std.testing.expectEqual(@as(u16, 1), layout.rows);
     try std.testing.expectEqual(@as(u31, 7), layout.padding.left);
@@ -100,7 +119,7 @@ test "layout reduces excessive padding to retain a cell" {
 }
 
 test "layout clips one cell when the surface is smaller than a cell" {
-    const layout = init(4, 7, 10, 20, .{ .left = 2, .right = 2, .top = 2, .bottom = 2 });
+    const layout = init(4, 7, 10, 20, .{ .left = 2, .right = 2, .top = 2, .bottom = 2 }, true);
     try std.testing.expectEqual(@as(u16, 1), layout.columns);
     try std.testing.expectEqual(@as(u16, 1), layout.rows);
     try std.testing.expectEqual(@as(u31, 4), layout.grid_width);
