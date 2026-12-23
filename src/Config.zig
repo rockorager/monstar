@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const vt = @import("ghostty-vt");
 const config_theme = @import("config_theme.zig");
 const keybind = @import("keybind.zig");
+const TerminalLayout = @import("TerminalLayout.zig");
 
 const log = std.log.scoped(.config);
 const baseline_dpi = 96.0;
@@ -119,8 +120,8 @@ font_thicken_strength: ThickenStrength = .auto,
 /// both sides; two values are left/right for X and top/bottom for Y.
 window_padding_x: WindowPadding = .{},
 window_padding_y: WindowPadding = .{},
-/// Distribute leftover cell-grid space evenly across opposing padding edges.
-window_padding_balance: bool = false,
+/// Where to put the pixels left over after fitting whole cells, as in Ghostty.
+window_padding_balance: TerminalLayout.Balance = .false,
 /// Initial terminal grid size in cells; 0 leaves a dimension unset. Both must
 /// be set to take effect. Nonzero values are clamped to at least 10 columns
 /// and 4 rows. This only affects startup; reloads do not resize the window.
@@ -444,12 +445,7 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
     } else if (std.mem.eql(u8, key, "window-padding-y")) {
         self.window_padding_y = try parseWindowPadding(value);
     } else if (std.mem.eql(u8, key, "window-padding-balance")) {
-        self.window_padding_balance = if (std.mem.eql(u8, value, "true"))
-            true
-        else if (std.mem.eql(u8, value, "false"))
-            false
-        else
-            return error.InvalidValue;
+        self.window_padding_balance = std.meta.stringToEnum(TerminalLayout.Balance, value) orelse return error.InvalidValue;
     } else if (std.mem.eql(u8, key, "window-width")) {
         self.window_width = try parseWindowCells(value, min_window_width);
     } else if (std.mem.eql(u8, key, "window-height")) {
@@ -860,7 +856,7 @@ test "defaults" {
     try std.testing.expectEqual(FontSize{ .points = 12 }, config.font_size);
     try std.testing.expectEqual(WindowPadding{}, config.window_padding_x);
     try std.testing.expectEqual(WindowPadding{}, config.window_padding_y);
-    try std.testing.expect(!config.window_padding_balance);
+    try std.testing.expectEqual(.false, config.window_padding_balance);
     try std.testing.expectEqual(@as(?Command, null), config.command);
     try std.testing.expectEqual(@as(?[:0]const u8, null), config.pipe_command_output);
     try std.testing.expectEqual(.never, config.notify_on_command_finish);
@@ -920,7 +916,7 @@ test "parse config" {
         \\font-size = 14.5
         \\window-padding-x = 4
         \\window-padding-y = 6, 10
-        \\window-padding-balance = true
+        \\window-padding-balance = equal
         \\command = /usr/bin/fish --login
         \\pipe-command-output = cat > /tmp/monstar-output
         \\linux-cgroup = always
@@ -964,7 +960,7 @@ test "parse config" {
     try std.testing.expectEqual(FontSize{ .points = 14.5 }, config.font_size);
     try std.testing.expectEqual(WindowPadding{ .first = 4, .second = 4 }, config.window_padding_x);
     try std.testing.expectEqual(WindowPadding{ .first = 6, .second = 10 }, config.window_padding_y);
-    try std.testing.expect(config.window_padding_balance);
+    try std.testing.expectEqual(.equal, config.window_padding_balance);
     try std.testing.expectEqualStrings("/usr/bin/fish --login", config.command.?.shell);
     try std.testing.expectEqualStrings("cat > /tmp/monstar-output", config.pipe_command_output.?);
     try std.testing.expectEqual(LinuxCgroup.always, config.linux_cgroup);
@@ -1298,7 +1294,7 @@ test "invalid window padding keeps the previous value" {
     );
     try std.testing.expectEqual(WindowPadding{ .first = 3, .second = 7 }, config.window_padding_x);
     try std.testing.expectEqual(WindowPadding{}, config.window_padding_y);
-    try std.testing.expect(config.window_padding_balance);
+    try std.testing.expectEqual(.true, config.window_padding_balance);
 }
 
 test "window size accepts cells, clamps minimums, and keeps zero unset" {

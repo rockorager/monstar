@@ -379,9 +379,18 @@ Set minimum top and bottom padding in logical pixels.
 One value applies to both sides; two values set top and bottom independently.
 The default is zero.
 .TP
-.BI window-padding-balance " = true|false"
-Distribute leftover cell-grid space evenly across opposing padding edges
-instead of leaving it on the right and bottom.
+.BI window-padding-balance " = false|true|equal"
+Choose where the pixels left over after fitting whole cells go, as in Ghostty.
+.B false
+leaves them on the right and bottom.
+.B equal
+splits them evenly between opposing edges.
+.B true
+splits them the same way, but caps the top padding at the mean of the left
+and right padding plus half a cell, and moves the excess to the bottom.
+Neither moves an edge below its
+.B window-padding
+minimum.
 The default is
 .BR false .
 .TP

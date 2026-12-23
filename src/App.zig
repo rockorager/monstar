@@ -5984,7 +5984,7 @@ test "wheel frames route reports, viewport movement, and keys without sharing re
     app.window.pointer = null;
     app.font.cell_width = 10;
     app.font.cell_height = 20;
-    app.layout = .init(160, 60, 10, 20, .{}, false);
+    app.layout = .init(160, 60, 10, 20, .{}, .false);
     app.pointer_x = 5;
     app.pointer_y = 5;
     app.pointer_inside = false;
@@ -9097,7 +9097,7 @@ fn fireResize(self: *App) void {
 }
 
 test "scrollbar geometry maps viewport rows across the track" {
-    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, false);
+    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, .false);
     const top = scrollbarGeometry(.{ .total = 100, .offset = 0, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
     const middle = scrollbarGeometry(.{ .total = 100, .offset = 40, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
     const bottom = scrollbarGeometry(.{ .total = 100, .offset = 80, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
@@ -9121,7 +9121,7 @@ test "scrollbar geometry maps viewport rows across the track" {
 }
 
 test "scrollbar preserves partial rows and subpixel thumb positions" {
-    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, false);
+    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, .false);
     // A 70 px track travel over 80 rows gives 0.875 px per row. Neither
     // a partial row nor the resulting fraction of a pixel may be rounded.
     for ([_]struct { row: usize, fraction: f64, y: f64 }{

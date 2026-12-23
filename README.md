@@ -156,9 +156,10 @@ Other settings:
 
 - **app-id** — Wayland app-id and desktop-entry hint for desktop integration
   (default `dev.rockorager.monstar`).
-- **window-padding-balance** — Distribute leftover cell-grid space evenly
-  across opposing padding edges instead of leaving it on the right and bottom
-  (default `false`).
+- **window-padding-balance** — Where the pixels left over after fitting whole
+  cells go, as in Ghostty: `false` leaves them on the right and bottom, `equal`
+  splits them evenly between opposing edges, and `true` does the same but
+  caps the top padding (default `false`).
 - **window-width / window-height** — Initial terminal grid size in cells.
   Both must be set; values below 10 columns or 4 rows are raised to that
   minimum. `--window-size-chars` sets both; `--window-size-pixels` takes
