@@ -479,7 +479,7 @@ fn initialTerminalSize(size: InitialSize, font: *const Font, config: Config) Sta
             },
         },
         .pixels => |pixels| pixels: {
-            const layout = TerminalLayout.init(pixels.width, pixels.height, font.cell_width, font.cell_height, padding);
+            const layout = TerminalLayout.init(pixels.width, pixels.height, font.cell_width, font.cell_height, padding, config.window_padding_balance);
             break :pixels .{
                 .cols = layout.columns,
                 .rows = layout.rows,
@@ -637,6 +637,7 @@ pub fn init(
         font.cell_width,
         font.cell_height,
         startup_padding,
+        config.window_padding_balance,
     );
 
     var colors = try config.terminalColors(alloc, .dark);
@@ -5983,7 +5984,7 @@ test "wheel frames route reports, viewport movement, and keys without sharing re
     app.window.pointer = null;
     app.font.cell_width = 10;
     app.font.cell_height = 20;
-    app.layout = .init(160, 60, 10, 20, .{});
+    app.layout = .init(160, 60, 10, 20, .{}, .false);
     app.pointer_x = 5;
     app.pointer_y = 5;
     app.pointer_inside = false;
@@ -9013,6 +9014,7 @@ fn resizeForConfig(self: *App, width: u31, height: u31, config: Config) anyerror
         self.font.cell_width,
         self.font.cell_height,
         physicalPadding(config, self.window.scale120),
+        config.window_padding_balance,
     );
     const layout_changed = !std.meta.eql(layout, self.layout);
     self.layout = layout;
@@ -9095,7 +9097,7 @@ fn fireResize(self: *App) void {
 }
 
 test "scrollbar geometry maps viewport rows across the track" {
-    const layout = TerminalLayout.init(100, 100, 10, 10, .{});
+    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, .false);
     const top = scrollbarGeometry(.{ .total = 100, .offset = 0, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
     const middle = scrollbarGeometry(.{ .total = 100, .offset = 40, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
     const bottom = scrollbarGeometry(.{ .total = 100, .offset = 80, .len = 20 }, 0, layout, 120, scrollbar_default_alpha).?;
@@ -9119,7 +9121,7 @@ test "scrollbar geometry maps viewport rows across the track" {
 }
 
 test "scrollbar preserves partial rows and subpixel thumb positions" {
-    const layout = TerminalLayout.init(100, 100, 10, 10, .{});
+    const layout = TerminalLayout.init(100, 100, 10, 10, .{}, .false);
     // A 70 px track travel over 80 rows gives 0.875 px per row. Neither
     // a partial row nor the resulting fraction of a pixel may be rounded.
     for ([_]struct { row: usize, fraction: f64, y: f64 }{
