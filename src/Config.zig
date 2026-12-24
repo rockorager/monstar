@@ -167,6 +167,8 @@ inertial_scrolling: bool = true,
 /// Render scrollback movement in pixels rather than whole rows, easing
 /// mouse wheel steps.
 smooth_scrolling: bool = true,
+/// Whether a quick middle-click pastes the primary selection.
+middle_click_paste: bool = true,
 /// User keybindings, backed by the config arena. Defaults are resolved separately.
 keybinds: std.ArrayList(keybind.Binding) = .empty,
 /// Duration of the post-copy selection flash in milliseconds; 0 disables it
@@ -486,19 +488,11 @@ pub fn set(self: *Config, arena: std.mem.Allocator, key: []const u8, value: []co
     } else if (std.mem.eql(u8, key, "keybind")) {
         try keybind.put(&self.keybinds, arena, value);
     } else if (std.mem.eql(u8, key, "inertial-scrolling")) {
-        self.inertial_scrolling = if (std.mem.eql(u8, value, "true"))
-            true
-        else if (std.mem.eql(u8, value, "false"))
-            false
-        else
-            return error.InvalidValue;
+        self.inertial_scrolling = try parseBool(value);
     } else if (std.mem.eql(u8, key, "smooth-scrolling")) {
-        self.smooth_scrolling = if (std.mem.eql(u8, value, "true"))
-            true
-        else if (std.mem.eql(u8, value, "false"))
-            false
-        else
-            return error.InvalidValue;
+        self.smooth_scrolling = try parseBool(value);
+    } else if (std.mem.eql(u8, key, "middle-click-paste")) {
+        self.middle_click_paste = try parseBool(value);
     } else if (std.mem.eql(u8, key, "copy-highlight-duration")) {
         self.copy_highlight_duration = std.fmt.parseInt(u32, value, 10) catch return error.InvalidValue;
     } else if (std.mem.eql(u8, key, "copy-on-select")) {
@@ -703,6 +697,12 @@ fn parseScrollMultiplier(value: []const u8) error{InvalidValue}!f64 {
     const multiplier = std.fmt.parseFloat(f64, std.mem.trim(u8, value, " \t")) catch return error.InvalidValue;
     if (!std.math.isFinite(multiplier)) return error.InvalidValue;
     return std.math.clamp(multiplier, 0.01, 10_000);
+}
+
+fn parseBool(value: []const u8) error{InvalidValue}!bool {
+    if (std.mem.eql(u8, value, "true")) return true;
+    if (std.mem.eql(u8, value, "false")) return false;
+    return error.InvalidValue;
 }
 
 fn parseOpacity(value: []const u8) error{InvalidValue}!u8 {
@@ -1143,6 +1143,14 @@ test "smooth scrolling defaults on and accepts booleans independently of inertia
     try config.set(std.testing.allocator, "smooth-scrolling", "true");
     try std.testing.expect(config.smooth_scrolling and !config.inertial_scrolling);
     try std.testing.expectError(error.InvalidValue, config.set(std.testing.allocator, "smooth-scrolling", "yes"));
+}
+
+test "middle-click paste defaults on and accepts booleans" {
+    var config: Config = .{};
+    try std.testing.expect(config.middle_click_paste);
+    try config.set(std.testing.allocator, "middle-click-paste", "false");
+    try std.testing.expect(!config.middle_click_paste);
+    try std.testing.expectError(error.InvalidValue, config.set(std.testing.allocator, "middle-click-paste", "yes"));
 }
 
 test "copy highlight duration accepts milliseconds and zero" {

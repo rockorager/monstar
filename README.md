@@ -185,6 +185,10 @@ Other settings:
   high-resolution wheels) are eased over a short animation (default `true`).
   Set to `false` for whole-row scrolling. Scrolling sent to applications stays
   discrete.
+- **middle-click-paste** — Whether a quick middle click pastes the primary
+  selection (default `true`). Holding and dragging the middle button
+  autoscrolls the viewport, alternate screen, or mouse-reporting applications
+  regardless of this setting.
 - **copy-highlight-duration** — Post-copy selection flash in milliseconds;
   `0` disables the flash (default `200`). Unless the desktop requests reduced
   motion, corner brackets in the `copy-highlight` color also snap around the
